@@ -24,6 +24,7 @@ const pool = configured ? mysql.createPool({
     : { rejectUnauthorized: true },
   connectionLimit: 5,
   enableKeepAlive: true,
+  dateStrings: true, // return DATE/TIMESTAMP as plain strings (no timezone shifting)
 }) : null;
 
 const safeEqual = (a, b) => {
@@ -43,22 +44,54 @@ function authenticate(req, res, next) {
     const sig = req.get('x-signature') || '';
     if (!ts || Math.abs(Date.now() - ts) > 5 * 60 * 1000) // replay window: 5 min
       return res.status(401).json({ error: 'stale or missing timestamp' });
-    const expected = crypto.createHmac('sha256', HMAC_SECRET).update(`${ts}.`).update(req.rawBody).digest('hex');
+    const expected = crypto.createHmac('sha256', HMAC_SECRET).update(`${ts}.`)
+      .update(req.rawBody || Buffer.alloc(0)).digest('hex'); // GET requests have no body
     if (!safeEqual(sig, expected)) return res.status(401).json({ error: 'bad signature' });
   }
   next();
 }
 
-// ---- Validation ----
-const isTallyDate = (s) => /^\d{8}$/.test(s);
-function validateVoucher(v) {
-  if (!v || typeof v !== 'object') return 'voucher must be an object';
-  if (!/^\d{1,20}$/.test(String(v.vchid))) return 'invalid vchid';
-  if (typeof v.vchno !== 'string' || v.vchno.length > 100) return 'invalid vchno';
-  if (!isTallyDate(String(v.vchdt))) return 'invalid vchdt';
-  return null;
+// ---- Validation (lenient: any text accepted; lengths match the table's columns) ----
+const LIMITS = { vchid: 100, altid: 100, vchno: 100, vchtype: 100, partyname: 255 };
+
+// Scalar -> trimmed string; missing/empty -> null; objects/arrays -> undefined (invalid).
+function text(x) {
+  if (x === null || x === undefined) return null;
+  if (!['string', 'number', 'boolean'].includes(typeof x)) return undefined;
+  const s = String(x).trim();
+  return s === '' ? null : s;
 }
-const toDate = (s) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+
+// Tally YYYYMMDD -> YYYY-MM-DD, or null if it isn't a real calendar date (full value stays in payload).
+function toDate(x) {
+  const s = text(x);
+  if (!s || !/^\d{8}$/.test(s)) return null;
+  const iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+  const d = new Date(`${iso}T00:00:00Z`);
+  return !isNaN(d) && d.toISOString().startsWith(iso) ? iso : null;
+}
+
+// Fits DECIMAL(14,2), else null.
+function toAmount(x) {
+  const s = text(x);
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && Math.abs(n) < 1e12 ? n : null;
+}
+
+// Returns { row } or { error }.
+function toRow(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return { error: 'voucher must be an object' };
+  const f = {};
+  for (const [k, max] of Object.entries(LIMITS)) {
+    f[k] = text(v[k]);
+    if (f[k] === undefined) return { error: `${k} must be text or a number` };
+    if (f[k] && f[k].length > max) return { error: `${k} longer than ${max} characters` };
+  }
+  if (!f.vchid) return { error: 'vchid is required' };
+  return { row: [f.vchid, f.altid, f.vchno, toDate(v.vchdt), f.vchtype, f.partyname,
+                 toAmount(v.nfield2), JSON.stringify(v)] };
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -96,17 +129,15 @@ app.post('/api/sales', authenticate, async (req, res) => {
   if (!Array.isArray(vouchers) || vouchers.length === 0 || vouchers.length > 500)
     return res.status(400).json({ error: 'data must be an array of 1-500 vouchers' });
 
+  const rows = [];
   for (const [i, v] of vouchers.entries()) {
-    const err = validateVoucher(v);
-    if (err) return res.status(400).json({ error: `data[${i}]: ${err}` });
+    const { row, error } = toRow(v);
+    if (error) return res.status(400).json({ error: `data[${i}]: ${error}` });
+    rows.push(row);
   }
 
   // One multi-row upsert: a single round trip to the remote DB, and atomic in InnoDB.
   // `VALUES ?` with nested arrays is expanded and escaped by mysql2 (no string concatenation).
-  const rows = vouchers.map((v) => [
-    String(v.vchid), v.altid ?? null, v.vchno, toDate(String(v.vchdt)), v.vchtype ?? null,
-    v.partyname ?? null, Number(v.nfield2) || null, JSON.stringify(v),
-  ]);
   try {
     await pool.query(
       `INSERT INTO sales_vouchers (vchid, altid, vchno, vchdt, vchtype, partyname, total_amt, payload)
@@ -120,6 +151,25 @@ app.post('/api/sales', authenticate, async (req, res) => {
     res.json({ ok: true, saved: vouchers.length });
   } catch (e) {
     console.error('DB error:', e.message); // never return DB internals to the caller
+    res.status(500).json({ error: 'internal error' });
+  }
+});
+
+// ---- Read back: newest first. Paged so a large table can't exhaust memory. ----
+// GET /api/sales?limit=1000&offset=0  (limit max 5000)
+app.get('/api/sales', authenticate, async (req, res) => {
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 1000, 1), 5000);
+  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+  try {
+    const [[{ total }]] = await pool.query('SELECT COUNT(*) AS total FROM sales_vouchers');
+    const [rows] = await pool.query(
+      `SELECT vchid, altid, vchno, vchdt, vchtype, partyname, total_amt, payload, received_at, updated_at
+       FROM sales_vouchers ORDER BY updated_at DESC, vchid LIMIT ? OFFSET ?`,
+      [limit, offset]
+    );
+    res.json({ ok: true, total, limit, offset, count: rows.length, rows });
+  } catch (e) {
+    console.error('DB error:', e.message);
     res.status(500).json({ error: 'internal error' });
   }
 });
