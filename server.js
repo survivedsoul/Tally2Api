@@ -3,7 +3,7 @@ const fs = require('fs');
 const express = require('express');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
-const { Pool } = require('pg');
+const mysql = require('mysql2/promise');
 
 const { API_KEY, HMAC_SECRET, DATABASE_URL, DB_CA_FILE, PORT = 3000 } = process.env;
 const DEBUG_ONLY = process.env.ENABLE_DEBUG_ROUTE === 'true';
@@ -14,11 +14,16 @@ if (!configured && !DEBUG_ONLY) {
 }
 if (!configured) console.warn('API_KEY/DATABASE_URL not set: running with debug route only; /api/sales disabled.');
 
-// ---- DB: TLS-encrypted connection, parameterised queries only ----
-const pool = configured ? new Pool({
-  connectionString: DATABASE_URL,
-  ssl: DB_CA_FILE ? { ca: fs.readFileSync(DB_CA_FILE, 'utf8'), rejectUnauthorized: true } : undefined,
-  max: 5,
+// ---- DB: MySQL over TLS (always verified), parameterised queries only ----
+// DATABASE_URL = mysql://user:pass@host:port/dbname
+// DB_CA_FILE   = path to the provider's CA cert (on Render: a Secret File, e.g. /etc/secrets/ca.pem)
+const pool = configured ? mysql.createPool({
+  uri: DATABASE_URL,
+  ssl: DB_CA_FILE
+    ? { ca: fs.readFileSync(DB_CA_FILE, 'utf8'), rejectUnauthorized: true }
+    : { rejectUnauthorized: true },
+  connectionLimit: 5,
+  enableKeepAlive: true,
 }) : null;
 
 const safeEqual = (a, b) => {
@@ -96,29 +101,26 @@ app.post('/api/sales', authenticate, async (req, res) => {
     if (err) return res.status(400).json({ error: `data[${i}]: ${err}` });
   }
 
-  const client = await pool.connect();
+  // One multi-row upsert: a single round trip to the remote DB, and atomic in InnoDB.
+  // `VALUES ?` with nested arrays is expanded and escaped by mysql2 (no string concatenation).
+  const rows = vouchers.map((v) => [
+    String(v.vchid), v.altid ?? null, v.vchno, toDate(String(v.vchdt)), v.vchtype ?? null,
+    v.partyname ?? null, Number(v.nfield2) || null, JSON.stringify(v),
+  ]);
   try {
-    await client.query('BEGIN');
-    for (const v of vouchers) {
-      await client.query(
-        `INSERT INTO sales_vouchers (vchid, altid, vchno, vchdt, vchtype, partyname, total_amt, payload)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-         ON CONFLICT (vchid) DO UPDATE SET
-           altid=EXCLUDED.altid, vchno=EXCLUDED.vchno, vchdt=EXCLUDED.vchdt, vchtype=EXCLUDED.vchtype,
-           partyname=EXCLUDED.partyname, total_amt=EXCLUDED.total_amt, payload=EXCLUDED.payload,
-           updated_at=now()`,
-        [String(v.vchid), v.altid ?? null, v.vchno, toDate(String(v.vchdt)), v.vchtype ?? null,
-         v.partyname ?? null, Number(v.nfield2) || null, JSON.stringify(v)]
-      );
-    }
-    await client.query('COMMIT');
+    await pool.query(
+      `INSERT INTO sales_vouchers (vchid, altid, vchno, vchdt, vchtype, partyname, total_amt, payload)
+       VALUES ?
+       ON DUPLICATE KEY UPDATE
+         altid=VALUES(altid), vchno=VALUES(vchno), vchdt=VALUES(vchdt), vchtype=VALUES(vchtype),
+         partyname=VALUES(partyname), total_amt=VALUES(total_amt), payload=VALUES(payload),
+         updated_at=CURRENT_TIMESTAMP`,
+      [rows]
+    );
     res.json({ ok: true, saved: vouchers.length });
   } catch (e) {
-    await client.query('ROLLBACK').catch(() => {});
     console.error('DB error:', e.message); // never return DB internals to the caller
     res.status(500).json({ error: 'internal error' });
-  } finally {
-    client.release();
   }
 });
 
