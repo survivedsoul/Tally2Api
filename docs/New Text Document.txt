@@ -1,0 +1,1 @@
+DB engine and version, host, port, database name, schema, and a dedicated user with only SELECT/INSERT/UPDATE on the sales table. Please also confirm SSL is enabled and send the CA certificate, and whitelist our server IP <your IP>. Tell us whether you'll run our table script or have your own table structure.
