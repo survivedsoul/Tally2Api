@@ -117,8 +117,12 @@ if (process.env.ENABLE_DEBUG_ROUTE === 'true') {
   });
 }
 
+const BODY_LIMIT = '25mb';  // a full Tally sync is ~7 KB per voucher
+const MAX_VOUCHERS = 5000;
+const CHUNK = 200;          // rows per INSERT, keeps each statement well under MySQL's max_allowed_packet
+
 app.use(express.json({
-  limit: '5mb',
+  limit: BODY_LIMIT,
   verify: (req, _res, buf) => { req.rawBody = buf; }, // exact bytes for HMAC
 }));
 
@@ -126,8 +130,8 @@ app.get('/health', (_req, res) => res.json({ ok: true }));
 
 app.post('/api/sales', authenticate, async (req, res) => {
   const vouchers = req.body && req.body.data;
-  if (!Array.isArray(vouchers) || vouchers.length === 0 || vouchers.length > 500)
-    return res.status(400).json({ error: 'data must be an array of 1-500 vouchers' });
+  if (!Array.isArray(vouchers) || vouchers.length === 0 || vouchers.length > MAX_VOUCHERS)
+    return res.status(400).json({ error: `data must be an array of 1-${MAX_VOUCHERS} vouchers` });
 
   const rows = [];
   for (const [i, v] of vouchers.entries()) {
@@ -136,22 +140,31 @@ app.post('/api/sales', authenticate, async (req, res) => {
     rows.push(row);
   }
 
-  // One multi-row upsert: a single round trip to the remote DB, and atomic in InnoDB.
+  // Multi-row upserts in chunks of CHUNK rows, all in one transaction: all saved or none.
   // `VALUES ?` with nested arrays is expanded and escaped by mysql2 (no string concatenation).
+  const conn = await pool.getConnection().catch((e) => { console.error('DB error:', e.message); return null; });
+  if (!conn) return res.status(500).json({ error: 'internal error' });
   try {
-    await pool.query(
-      `INSERT INTO sales_vouchers (vchid, altid, vchno, vchdt, vchtype, partyname, total_amt, payload)
-       VALUES ?
-       ON DUPLICATE KEY UPDATE
-         altid=VALUES(altid), vchno=VALUES(vchno), vchdt=VALUES(vchdt), vchtype=VALUES(vchtype),
-         partyname=VALUES(partyname), total_amt=VALUES(total_amt), payload=VALUES(payload),
-         updated_at=CURRENT_TIMESTAMP`,
-      [rows]
-    );
+    await conn.beginTransaction();
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      await conn.query(
+        `INSERT INTO sales_vouchers (vchid, altid, vchno, vchdt, vchtype, partyname, total_amt, payload)
+         VALUES ?
+         ON DUPLICATE KEY UPDATE
+           altid=VALUES(altid), vchno=VALUES(vchno), vchdt=VALUES(vchdt), vchtype=VALUES(vchtype),
+           partyname=VALUES(partyname), total_amt=VALUES(total_amt), payload=VALUES(payload),
+           updated_at=CURRENT_TIMESTAMP`,
+        [rows.slice(i, i + CHUNK)]
+      );
+    }
+    await conn.commit();
     res.json({ ok: true, saved: vouchers.length });
   } catch (e) {
+    await conn.rollback().catch(() => {});
     console.error('DB error:', e.message); // never return DB internals to the caller
     res.status(500).json({ error: 'internal error' });
+  } finally {
+    conn.release();
   }
 });
 
@@ -175,6 +188,10 @@ app.get('/api/sales', authenticate, async (req, res) => {
 });
 
 app.use((err, _req, res, _next) => {
+  if (err.type === 'entity.too.large')
+    return res.status(413).json({ error: `request too large (max ${BODY_LIMIT}); send fewer vouchers per request` });
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'invalid JSON' });
+  if (err.type === 'charset.unsupported') return res.status(415).json({ error: 'unsupported charset' });
   res.status(err.status || 400).json({ error: 'bad request' });
 });
 

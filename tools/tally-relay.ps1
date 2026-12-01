@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Target  = $Target.TrimEnd('/')
 $Latin1  = [Text.Encoding]::GetEncoding(28591)
-$MaxBody = 20MB
+$MaxBody = 30MB   # above the API's own 25 MB limit, so the API's clearer error is what Tally sees
 # Hop-by-hop / restricted headers that must not be copied onto the outgoing request.
 $Skip = @('host', 'connection', 'content-length', 'transfer-encoding', 'expect', 'keep-alive',
           'proxy-connection', 'te', 'trailer', 'upgrade', 'date', 'range', 'if-modified-since')
