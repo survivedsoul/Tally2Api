@@ -1,0 +1,593 @@
+;; =====================================================================================
+;; Tally2Api - send Sales / Sales Order vouchers to the API as JSON (TallyPrime 3.0+)
+;;
+;; Tally --HTTP POST--> http://localhost:8080/api/sales (relay service) --HTTPS--> server
+;;
+;; Load: F1 (Help) > TDLs & AddOns > F4 Manage Local TDLs > Load TDL on startup: Yes,
+;;       add the full path of this file.  Then: Gateway of Tally > "Send Sales to Tally2Api".
+;; Sends every Sales and Sales Order voucher in the current period (Alt+F2 to change it).
+;; The server accepts up to 5000 vouchers / 25 MB per request: use a shorter period for more.
+;;
+;; Payload (matches docs/Sales.json):
+;;   { "data": [ { vchid, altid, vchno, vchdt(YYYYMMDD), ..., nfield2(total),
+;;                 "allled": [ { ledname, ..., "billsob1": [...],
+;;                               "invtryalloc": [ { stkitemname, ..., "batchalloc": [...] } ] } ] } ] }
+;; =====================================================================================
+
+;; ---------------- Settings: edit these two ----------------
+[System: Formula]
+    T2A URL   : "http://localhost:8080/api/sales"
+    T2A Token : "<YOUR_API_TOKEN>"
+
+;; ---------------- Menu ----------------
+[#Menu: Gateway of Tally]
+    Add : Key Item : At End : "Send Sales to Tally2Api" : S : Call : T2A Send
+
+[Function: T2A Send]
+    00 : IF : $$Number:$$NumItems:T2A Vouchers = 0
+    01 :    MSGBOX : "Tally2Api" : "No Sales / Sales Order vouchers in the current period."
+    02 :    RETURN
+    03 : END IF
+    04 : HTTP POST : @@T2A URL : "UTF-8" : T2A Request : T2A Error : T2A Success
+
+;; ---------------- Vouchers to send ----------------
+[Collection: T2A Vouchers]
+    Type   : Voucher
+    Filter : T2A IsSalesLike
+    Fetch  : *, AllLedgerEntries.*, AllLedgerEntries.BillAllocations.*, AllLedgerEntries.InventoryAllocations.*, AllLedgerEntries.InventoryAllocations.BatchAllocations.*, Address, BasicBuyerAddress
+
+[System: Formula]
+    T2A IsSalesLike : $$IsSales:$VoucherTypeName OR $$IsSalesOrder:$VoucherTypeName
+    ;; debit positive, credit negative
+    T2A Amt         : $$String:(-1 * $$Number:$Amount)
+    T2A VchTypeId   : $$String:($MasterID:VoucherType:$VoucherTypeName)
+    T2A Reserved    : if $$IsEmpty:($ReservedName:VoucherType:$VoucherTypeName) then $Parent:VoucherType:$VoucherTypeName else $ReservedName:VoucherType:$VoucherTypeName
+
+;; ---------------- Request (JSON body + headers) ----------------
+[Report: T2A Request]
+    Form          : T2A Request
+    Export Header : "Accept: application/json"
+    Export Header : "Accept-Charset: utf-8"
+    Export Header : "Authorization: Bearer " + @@T2A Token
+    Export Header : "Content-Type: application/json;charset=utf-8"
+
+[Form: T2A Request]
+    Parts : T2A Vouchers
+
+[Part: T2A Vouchers]
+    Lines   : T2A Voucher
+    Repeat  : T2A Voucher : T2A Vouchers
+    Scroll  : Vertical
+    JSONTag : "data"
+
+[Line: T2A Voucher]
+    Fields  : T2A vchid, T2A altid, T2A vchno, T2A vchdt, T2A vchtype, T2A vchtypeid, T2A vchresvdname
+    Fields  : T2A vchidenty, T2A partyname, T2A partyid, T2A refno, T2A refdt
+    Fields  : T2A billng, T2A billstate, T2A billcountry, T2A billgst, T2A placsuppy
+    Fields  : T2A consig, T2A consigstate, T2A consigcountry, T2A consiggst
+    Fields  : T2A iscost, T2A costid, T2A isinv, T2A prestdv, T2A narr
+    Fields  : T2A isoptnl, T2A iscancl, T2A ispostdt, T2A isdeltd, T2A haslog, T2A impvchid
+    Fields  : T2A billpincode, T2A consigpincode, T2A billaddrs, T2A consigaddrs
+    Fields  : T2A sfield1, T2A sfield2, T2A sfield3, T2A sfield4, T2A nfield1, T2A nfield2
+    Explode : T2A Ledgers
+
+;; base for every JSON value
+[Field: T2A Str]
+    Use     : Name Field
+    Width   : 500
+    Skip    : Yes
+
+[Field: T2A vchid]
+    Use     : T2A Str
+    JSONTag : "vchid"
+    Set as  : $$String:$MasterID
+
+[Field: T2A altid]
+    Use     : T2A Str
+    JSONTag : "altid"
+    Set as  : $$String:$AlterID
+
+[Field: T2A vchno]
+    Use     : T2A Str
+    JSONTag : "vchno"
+    Set as  : $VoucherNumber
+
+[Field: T2A vchdt]
+    Use     : T2A Str
+    JSONTag : "vchdt"
+    Set as  : $$String:$Date:UniversalDate
+
+[Field: T2A vchtype]
+    Use     : T2A Str
+    JSONTag : "vchtype"
+    Set as  : $VoucherTypeName
+
+[Field: T2A vchtypeid]
+    Use     : T2A Str
+    JSONTag : "vchtypeid"
+    Set as  : @@T2A VchTypeId
+
+[Field: T2A vchresvdname]
+    Use     : T2A Str
+    JSONTag : "vchresvdname"
+    Set as  : @@T2A Reserved
+
+[Field: T2A vchidenty]
+    Use     : T2A Str
+    JSONTag : "vchidenty"
+    Set as  : if $$IsAccountingVch:$VoucherTypeName then "Accounting Voucher" else "Inventory Voucher"
+
+[Field: T2A partyname]
+    Use     : T2A Str
+    JSONTag : "partyname"
+    Set as  : $PartyLedgerName
+
+[Field: T2A partyid]
+    Use     : T2A Str
+    JSONTag : "partyid"
+    Set as  : $$String:($MasterID:Ledger:$PartyLedgerName)
+
+[Field: T2A refno]
+    Use     : T2A Str
+    JSONTag : "refno"
+    Set as  : $Reference
+
+[Field: T2A refdt]
+    Use     : T2A Str
+    JSONTag : "refdt"
+    Set as  : $$String:$ReferenceDate:UniversalDate
+
+[Field: T2A billng]
+    Use     : T2A Str
+    JSONTag : "billng"
+    Set as  : $PartyMailingName
+
+[Field: T2A billstate]
+    Use     : T2A Str
+    JSONTag : "billstate"
+    Set as  : $StateName
+
+[Field: T2A billcountry]
+    Use     : T2A Str
+    JSONTag : "billcountry"
+    Set as  : $CountryOfResidence
+
+[Field: T2A billgst]
+    Use     : T2A Str
+    JSONTag : "billgst"
+    Set as  : $PartyGSTIN
+
+[Field: T2A placsuppy]
+    Use     : T2A Str
+    JSONTag : "placsuppy"
+    Set as  : $PlaceOfSupply
+
+[Field: T2A consig]
+    Use     : T2A Str
+    JSONTag : "consig"
+    Set as  : $BasicBuyerName
+
+[Field: T2A consigstate]
+    Use     : T2A Str
+    JSONTag : "consigstate"
+    Set as  : $ConsigneeStateName
+
+[Field: T2A consigcountry]
+    Use     : T2A Str
+    JSONTag : "consigcountry"
+    Set as  : $ConsigneeCountryName
+
+[Field: T2A consiggst]
+    Use     : T2A Str
+    JSONTag : "consiggst"
+    Set as  : $ConsigneeGSTIN
+
+[Field: T2A iscost]
+    Use     : T2A Str
+    JSONTag : "iscost"
+    Set as  : if $$IsEmpty:$CostCentreName then "0" else "1"
+
+[Field: T2A costid]
+    Use     : T2A Str
+    JSONTag : "costid"
+    Set as  : if $$IsEmpty:$CostCentreName then "0" else $$String:($MasterID:CostCentre:$CostCentreName)
+
+[Field: T2A isinv]
+    Use     : T2A Str
+    JSONTag : "isinv"
+    Set as  : if $IsInvoice then "1" else "0"
+
+[Field: T2A prestdv]
+    Use     : T2A Str
+    JSONTag : "prestdv"
+    Set as  : $PersistedView
+
+[Field: T2A narr]
+    Use     : T2A Str
+    JSONTag : "narr"
+    Set as  : $Narration
+
+[Field: T2A isoptnl]
+    Use     : T2A Str
+    JSONTag : "isoptnl"
+    Set as  : if $IsOptional then "1" else "0"
+
+[Field: T2A iscancl]
+    Use     : T2A Str
+    JSONTag : "iscancl"
+    Set as  : if $IsCancelled then "1" else "0"
+
+[Field: T2A ispostdt]
+    Use     : T2A Str
+    JSONTag : "ispostdt"
+    Set as  : if $IsPostDated then "1" else "0"
+
+[Field: T2A isdeltd]
+    Use     : T2A Str
+    JSONTag : "isdeltd"
+    Set as  : if $IsDeleted then "1" else "0"
+
+[Field: T2A haslog]
+    Use     : T2A Str
+    JSONTag : "haslog"
+    Set as  : if $$IsEmpty:$AlterID OR $AlterID = $MasterID then "No" else "Yes"
+
+[Field: T2A impvchid]
+    Use     : T2A Str
+    JSONTag : "impvchid"
+    Set as  : "0"
+
+[Field: T2A billpincode]
+    Use     : T2A Str
+    JSONTag : "billpincode"
+    Set as  : $PartyPinCode
+
+[Field: T2A consigpincode]
+    Use     : T2A Str
+    JSONTag : "consigpincode"
+    Set as  : $ConsigneePinCode
+
+[Field: T2A billaddrs]
+    Use     : T2A Str
+    JSONTag : "billaddrs"
+    Set as  : $$FullList:Address:$Address
+
+[Field: T2A consigaddrs]
+    Use     : T2A Str
+    JSONTag : "consigaddrs"
+    Set as  : $$FullList:BasicBuyerAddress:$BasicBuyerAddress
+
+
+;; Free fields: change the formulas to the UDFs / fields you want.
+;; order no
+[Field: T2A sfield1]
+    Use     : T2A Str
+    JSONTag : "sfield1"
+    Set as  : $BasicOrderRef
+
+;; order date
+[Field: T2A sfield2]
+    Use     : T2A Str
+    JSONTag : "sfield2"
+    Set as  : $$String:$BasicOrderDate
+
+;; vehicle no
+[Field: T2A sfield3]
+    Use     : T2A Str
+    JSONTag : "sfield3"
+    Set as  : $BasicShipVesselNo
+
+;; dispatch doc no
+[Field: T2A sfield4]
+    Use     : T2A Str
+    JSONTag : "sfield4"
+    Set as  : $BasicShipDocumentNo
+
+[Field: T2A nfield1]
+    Use     : T2A Str
+    JSONTag : "nfield1"
+    Set as  : $$String:$$Number:($$CollQtyTotal:AllInventoryEntries:$BilledQty)
+
+;; server stores this as total_amt
+[Field: T2A nfield2]
+    Use     : T2A Str
+    JSONTag : "nfield2"
+    Set as  : $$String:$$Abs:($$FilterAmtTotal:AllLedgerEntries:T2A IsPartyLine:$Amount)
+
+
+[System: Formula]
+    T2A IsPartyLine : $LedgerName = $$Owner:$PartyLedgerName
+
+;; ---------------- Ledger lines: "allled" ----------------
+[Part: T2A Ledgers]
+    Lines   : T2A Ledger
+    Repeat  : T2A Ledger : AllLedgerEntries
+    Scroll  : Vertical
+    JSONTag : "allled"
+
+[Line: T2A Ledger]
+    Fields  : T2A ledname, T2A ledid, T2A isdeemd, T2A ispartyled, T2A lamt
+    Explode : T2A Bills    : $$NumItems:BillAllocations > 0
+    Explode : T2A InvAlloc : $$NumItems:InventoryAllocations > 0
+
+[Field: T2A ledname]
+    Use     : T2A Str
+    JSONTag : "ledname"
+    Set as  : $LedgerName
+
+[Field: T2A ledid]
+    Use     : T2A Str
+    JSONTag : "ledid"
+    Set as  : $$String:($MasterID:Ledger:$LedgerName)
+
+[Field: T2A isdeemd]
+    Use     : T2A Str
+    JSONTag : "isdeemd"
+    Set as  : if $IsDeemedPositive then "1" else "0"
+
+[Field: T2A ispartyled]
+    Use     : T2A Str
+    JSONTag : "ispartyled"
+    Set as  : if $IsPartyLedger then "1" else "0"
+
+[Field: T2A lamt]
+    Use     : T2A Str
+    JSONTag : "amt"
+    Set as  : @@T2A Amt
+
+
+;; ---------------- Bill allocations: "billsob1" ----------------
+[Part: T2A Bills]
+    Lines   : T2A Bill
+    Repeat  : T2A Bill : BillAllocations
+    Scroll  : Vertical
+    JSONTag : "billsob1"
+
+[Line: T2A Bill]
+    Fields  : T2A billname, T2A billtype, T2A deemdposv, T2A crdperd, T2A bamt
+
+[Field: T2A billname]
+    Use     : T2A Str
+    JSONTag : "billname"
+    Set as  : $Name
+
+[Field: T2A billtype]
+    Use     : T2A Str
+    JSONTag : "billtype"
+    Set as  : $BillType
+
+[Field: T2A deemdposv]
+    Use     : T2A Str
+    JSONTag : "deemdposv"
+    Set as  : if $$Owner:$IsDeemedPositive then "1" else "0"
+
+[Field: T2A crdperd]
+    Use     : T2A Str
+    JSONTag : "crdperd"
+    Set as  : $$String:$BillCreditPeriod
+
+[Field: T2A bamt]
+    Use     : T2A Str
+    JSONTag : "amt"
+    Set as  : @@T2A Amt
+
+
+;; ---------------- Inventory allocations: "invtryalloc" ----------------
+[Part: T2A InvAlloc]
+    Lines   : T2A Inv
+    Repeat  : T2A Inv : InventoryAllocations
+    Scroll  : Vertical
+    JSONTag : "invtryalloc"
+
+[Line: T2A Inv]
+    Fields  : T2A stkitemname, T2A stkitemid, T2A iisdeemd, T2A irate, T2A iamt
+    Fields  : T2A actqty, T2A bildqty, T2A unisymbl, T2A unisymblid, T2A actqty2, T2A bildqty2
+    Fields  : T2A unisymblr, T2A punit, T2A sunit
+    Explode : T2A Batches : $$NumItems:BatchAllocations > 0
+
+[Field: T2A stkitemname]
+    Use     : T2A Str
+    JSONTag : "stkitemname"
+    Set as  : $StockItemName
+
+[Field: T2A stkitemid]
+    Use     : T2A Str
+    JSONTag : "stkitemid"
+    Set as  : $$String:($MasterID:StockItem:$StockItemName)
+
+[Field: T2A iisdeemd]
+    Use     : T2A Str
+    JSONTag : "isdeemd"
+    Set as  : if $IsDeemedPositive then "1" else "0"
+
+[Field: T2A irate]
+    Use     : T2A Str
+    JSONTag : "rate"
+    Set as  : $$String:$Rate
+
+[Field: T2A iamt]
+    Use     : T2A Str
+    JSONTag : "amt"
+    Set as  : @@T2A Amt
+
+[Field: T2A actqty]
+    Use     : T2A Str
+    JSONTag : "actqty"
+    Set as  : $$String:$ActualQty
+
+[Field: T2A bildqty]
+    Use     : T2A Str
+    JSONTag : "bildqty"
+    Set as  : $$String:$BilledQty
+
+[Field: T2A unisymbl]
+    Use     : T2A Str
+    JSONTag : "unisymbl"
+    Set as  : $BaseUnits:StockItem:$StockItemName
+
+[Field: T2A unisymblid]
+    Use     : T2A Str
+    JSONTag : "unisymblid"
+    Set as  : $$String:($MasterID:Unit:($BaseUnits:StockItem:$StockItemName))
+
+[Field: T2A actqty2]
+    Use     : T2A Str
+    JSONTag : "actqty2"
+    Set as  : $$String:($Conversion:StockItem:$StockItemName)
+
+[Field: T2A bildqty2]
+    Use     : T2A Str
+    JSONTag : "bildqty2"
+    Set as  : $$String:($Denominator:StockItem:$StockItemName)
+
+[Field: T2A unisymblr]
+    Use     : T2A Str
+    JSONTag : "unisymblr"
+    Set as  : $$String:$$RateUnit:$Rate
+
+[Field: T2A punit]
+    Use     : T2A Str
+    JSONTag : "punit"
+    Set as  : $BaseUnits:StockItem:$StockItemName
+
+[Field: T2A sunit]
+    Use     : T2A Str
+    JSONTag : "sunit"
+    Set as  : $AdditionalUnits:StockItem:$StockItemName
+
+
+;; ---------------- Batch allocations: "batchalloc" ----------------
+[Part: T2A Batches]
+    Lines   : T2A Batch
+    Repeat  : T2A Batch : BatchAllocations
+    Scroll  : Vertical
+    JSONTag : "batchalloc"
+
+[Line: T2A Batch]
+    Fields  : T2A gdwn, T2A gdwnid, T2A batch, T2A ordno, T2A orddt, T2A brate, T2A disc, T2A bamt2
+    Fields  : T2A leddisc, T2A bactqty, T2A bbildqty, T2A bunisymbl, T2A bunisymblid, T2A bactqty2
+    Fields  : T2A bbildqty2, T2A bunisymblr, T2A bpunit, T2A bsunit
+
+[Field: T2A gdwn]
+    Use     : T2A Str
+    JSONTag : "gdwn"
+    Set as  : $GodownName
+
+[Field: T2A gdwnid]
+    Use     : T2A Str
+    JSONTag : "gdwnid"
+    Set as  : $$String:($MasterID:Godown:$GodownName)
+
+[Field: T2A batch]
+    Use     : T2A Str
+    JSONTag : "batch"
+    Set as  : $BatchName
+
+[Field: T2A ordno]
+    Use     : T2A Str
+    JSONTag : "ordno"
+    Set as  : $OrderNo
+
+[Field: T2A orddt]
+    Use     : T2A Str
+    JSONTag : "orddt"
+    Set as  : $$String:$OrderDueDate
+
+[Field: T2A brate]
+    Use     : T2A Str
+    JSONTag : "rate"
+    Set as  : $$String:$$Owner:$Rate
+
+[Field: T2A disc]
+    Use     : T2A Str
+    JSONTag : "disc"
+    Set as  : $$String:$$Number:($$Owner:$Discount)
+
+[Field: T2A bamt2]
+    Use     : T2A Str
+    JSONTag : "amt"
+    Set as  : @@T2A Amt
+
+[Field: T2A leddisc]
+    Use     : T2A Str
+    JSONTag : "leddisc"
+    Set as  : "0"
+
+[Field: T2A bactqty]
+    Use     : T2A Str
+    JSONTag : "actqty"
+    Set as  : $$String:$ActualQty
+
+[Field: T2A bbildqty]
+    Use     : T2A Str
+    JSONTag : "bildqty"
+    Set as  : $$String:$BilledQty
+
+[Field: T2A bunisymbl]
+    Use     : T2A Str
+    JSONTag : "unisymbl"
+    Set as  : $$Owner:$BaseUnits:StockItem:$StockItemName
+
+[Field: T2A bunisymblid]
+    Use     : T2A Str
+    JSONTag : "unisymblid"
+    Set as  : $$String:($MasterID:Unit:($BaseUnits:StockItem:($$Owner:$StockItemName)))
+
+[Field: T2A bactqty2]
+    Use     : T2A Str
+    JSONTag : "actqty2"
+    Set as  : $$String:($Conversion:StockItem:($$Owner:$StockItemName))
+
+[Field: T2A bbildqty2]
+    Use     : T2A Str
+    JSONTag : "bildqty2"
+    Set as  : $$String:($Denominator:StockItem:($$Owner:$StockItemName))
+
+[Field: T2A bunisymblr]
+    Use     : T2A Str
+    JSONTag : "unisymblr"
+    Set as  : $$String:$$RateUnit:($$Owner:$Rate)
+
+[Field: T2A bpunit]
+    Use     : T2A Str
+    JSONTag : "punit"
+    Set as  : $BaseUnits:StockItem:($$Owner:$StockItemName)
+
+[Field: T2A bsunit]
+    Use     : T2A Str
+    JSONTag : "sunit"
+    Set as  : $AdditionalUnits:StockItem:($$Owner:$StockItemName)
+
+
+;; ---------------- Response handling ----------------
+;; Tally shows these after the POST. The relay window / http://localhost:8080/relay/status
+;; shows the full server answer.
+[Report: T2A Success]
+    Form : T2A Msg OK
+[Form: T2A Msg OK]
+    Parts : T2A Msg OK
+    Height : 20% Screen
+    Width  : 40% Screen
+[Part: T2A Msg OK]
+    Lines : T2A Msg OK
+[Line: T2A Msg OK]
+    Fields : T2A Msg OK
+[Field: T2A Msg OK]
+    Use  : Name Field
+    Info : "Sent " + $$String:($$NumItems:T2A Vouchers) + " voucher(s) to Tally2Api."
+    Full Width : Yes
+
+[Report: T2A Error]
+    Form : T2A Msg Err
+[Form: T2A Msg Err]
+    Parts : T2A Msg Err
+    Height : 20% Screen
+    Width  : 40% Screen
+[Part: T2A Msg Err]
+    Lines : T2A Msg Err
+[Line: T2A Msg Err]
+    Fields : T2A Msg Err
+[Field: T2A Msg Err]
+    Use  : Name Field
+    Info : "Tally2Api rejected the request or could not be reached. Check that the relay service is running and see its log."
+    Full Width : Yes
